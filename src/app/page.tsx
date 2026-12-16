@@ -31,33 +31,27 @@ function parseDateFromFilename(filename: string): string | null {
 }
 
 async function resolveAvailableModelsClient(apiKey: string): Promise<string[]> {
-  const fallback = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"];
   try {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
     );
-    if (!res.ok) return fallback;
+    if (!res.ok) return ["gemini-3.5-flash", "gemini-3.5-flash-lite"];
     const data = await res.json();
-    const models: string[] = (data.models || [])
-      .filter(
-        (m: any) =>
-          Array.isArray(m.supportedGenerationMethods) &&
-          m.supportedGenerationMethods.includes("generateContent") &&
-          typeof m.name === "string" &&
-          m.name.includes("gemini") &&
-          !m.name.includes("embedding") &&
-          !m.name.includes("vision") &&
-          !m.name.includes("image") &&
-          !m.name.includes("tts")
-      )
-      .map((m: any) => m.name.replace(/^models\//, ""));
+    const names: string[] = (data.models || []).map((m: any) =>
+      String(m.name || "").replace(/^models\//, "")
+    );
 
-    const prioritized = [
-      ...models.filter((n) => n.includes("3.5-flash") && !n.includes("lite")),
-      ...models.filter((n) => n.includes("3.5-flash-lite")),
-      ...models.filter((n) => n.includes("flash") && !n.includes("3.5")),
-      ...models.filter((n) => n.includes("pro")),
+    const exactOrder = [
+      "gemini-3.5-flash",
+      "gemini-3.5-flash-lite",
+      "gemini-2.5-flash-lite",
     ];
+    const matched = exactOrder.filter((target) => names.includes(target));
+    return matched.length > 0 ? matched : ["gemini-3.5-flash", "gemini-3.5-flash-lite"];
+  } catch {
+    return ["gemini-3.5-flash", "gemini-3.5-flash-lite"];
+  }
+}
 
     const unique = Array.from(new Set(prioritized));
     return unique.length > 0 ? unique : fallback;
@@ -483,11 +477,18 @@ export default function TranscriptArchitectPage() {
       let fullMarkdown = "";
       let lastError: any = null;
 
-      for (const modelName of candidateModels) {
-        for (let attempt = 1; attempt <= 2; attempt++) {
+   for (const modelName of candidateModels) {
+        try {
+          let sec = 0;
+          setLoadingStep(`AI 전사 중 (${modelName})... 0초 경과`);
+          const timer = setInterval(() => {
+            sec += 1;
+            setLoadingStep(`AI 전사 중 (${modelName})... ${sec}초 경과`);
+          }, 1000);
+
+          let streamRes: Response;
           try {
-            setLoadingStep(`AI 정밀 전사 스트리밍 중 (${modelName})...`);
-            const streamRes = await fetch(
+            streamRes = await fetch(
               `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
                 modelName
               )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(activeKey)}`,
@@ -499,73 +500,69 @@ export default function TranscriptArchitectPage() {
                   generationConfig: {
                     maxOutputTokens: 65536,
                     temperature: 0.2,
+                    thinkingConfig: { thinkingBudget: 0 },
                   },
                 }),
               }
             );
-
-            if (!streamRes.ok) {
-              const errText = await streamRes.text();
-              throw new Error(`(${streamRes.status}) ${errText}`);
-            }
-
-            const reader = streamRes.body?.getReader();
-            if (!reader) throw new Error("스트림 리더를 초기화할 수 없습니다.");
-
-            const decoder = new TextDecoder("utf-8");
-            let buffer = "";
-            let collected = "";
-
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              buffer += decoder.decode(value, { stream: true });
-              const lines = buffer.split("\n");
-              buffer = lines.pop() || "";
-
-              for (const line of lines) {
-                if (!line.startsWith("data: ")) continue;
-                const jsonStr = line.slice(6).trim();
-                if (!jsonStr || jsonStr === "[DONE]") continue;
-                try {
-                  const chunk = JSON.parse(jsonStr);
-                  const chunkText =
-                    chunk?.candidates?.[0]?.content?.parts
-                      ?.map((p: any) => p.text || "")
-                      .join("") || "";
-                  if (chunkText) {
-                    collected += chunkText;
-                    setStreamingPreview(collected.slice(-320));
-                  }
-                } catch {}
-              }
-            }
-
-            if (!collected.trim()) {
-              throw new Error("빈 응답이 반환되었습니다.");
-            }
-            fullMarkdown = collected;
-            break;
-          } catch (e: any) {
-            lastError = e;
-            const msg = String(e?.message || "");
-            const isTransient = msg.includes("503") || msg.includes("429") || msg.includes("overloaded");
-            const isNotFound = msg.includes("404");
-
-            if (isTransient && attempt < 2) {
-              setLoadingStep(`서버 혼잡 감지, 3초 후 재시도 중 (${modelName})...`);
-              await sleep(3000);
-              continue;
-            }
-            if (isTransient || isNotFound) {
-              break;
-            }
-            throw e;
+          } finally {
+            clearInterval(timer);
           }
-        }
-        if (fullMarkdown) break;
-      }
 
+          if (!streamRes.ok) {
+            const errText = await streamRes.text();
+            throw new Error(`[${modelName} 오류 ${streamRes.status}] ${errText.slice(0, 200)}`);
+          }
+
+          const reader = streamRes.body?.getReader();
+          if (!reader) throw new Error("스트림 리더 초기화 실패");
+
+          const decoder = new TextDecoder("utf-8");
+          let buffer = "";
+          let collected = "";
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() || "";
+
+            for (const line of lines) {
+              if (!line.startsWith("data: ")) continue;
+              const jsonStr = line.slice(6).trim();
+              if (!jsonStr || jsonStr === "[DONE]") continue;
+              try {
+                const chunk = JSON.parse(jsonStr);
+                const chunkText =
+                  chunk?.candidates?.[0]?.content?.parts
+                    ?.map((p: any) => p.text || "")
+                    .join("") || "";
+                if (chunkText) {
+                  collected += chunkText;
+                  setLoadingStep(`전사 수신 중 (${modelName})... ${collected.length.toLocaleString()}자 생성됨`);
+                  setStreamingPreview(collected.slice(-320));
+                }
+              } catch {}
+            }
+          }
+
+          if (!collected.trim()) {
+            throw new Error(`[${modelName}] 빈 응답 반환`);
+          }
+          fullMarkdown = collected;
+          break;
+        } catch (e: any) {
+          lastError = e;
+          const msg = String(e?.message || "");
+          if (msg.includes("404") || msg.includes("503") || msg.includes("429") || msg.includes("overloaded")) {
+            setStreamingPreview(`전환 안내: ${msg}`);
+            continue;
+          }
+          throw e;
+        }
+      }
+      
       if (!fullMarkdown) {
         throw lastError || new Error("현재 사용 가능한 Gemini 모델 호출에 실패했습니다.");
       }
