@@ -1,13 +1,45 @@
 import { NextRequest, NextResponse } from "next/server";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
-const CANDIDATE_MODELS = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.5-flash",
-  "gemini-3-flash",
-];
-
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// 현재 API 키로 실제 호출 가능한 Flash/Pro 모델 목록을 Google API에서 실시간 조회
+async function resolveAvailableModels(apiKey: string): Promise<string[]> {
+  const fallback = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"];
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+    );
+    if (!res.ok) return fallback;
+    const data = await res.json();
+    const models: string[] = (data.models || [])
+      .filter(
+        (m: any) =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes("generateContent") &&
+          typeof m.name === "string" &&
+          m.name.includes("gemini") &&
+          !m.name.includes("embedding") &&
+          !m.name.includes("vision") &&
+          !m.name.includes("image") &&
+          !m.name.includes("tts")
+      )
+      .map((m: any) => m.name.replace(/^models\//, ""));
+
+    // 최신 Flash 계열 우선 정렬 (3.5-flash-lite -> 3.5-flash -> 기타 flash -> pro 순)
+    const prioritized = [
+      ...models.filter((n) => n.includes("3.5-flash-lite")),
+      ...models.filter((n) => n.includes("3.5-flash") && !n.includes("lite")),
+      ...models.filter((n) => n.includes("flash") && !n.includes("3.5")),
+      ...models.filter((n) => n.includes("pro")),
+    ];
+
+    const unique = Array.from(new Set(prioritized));
+    return unique.length > 0 ? unique : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -34,6 +66,7 @@ export async function POST(req: NextRequest) {
     }
 
     const genAI = new GoogleGenerativeAI(apiKey);
+    const candidateModels = await resolveAvailableModels(apiKey);
 
     const systemPrompt = `당신은 'Transcript Architect'입니다.
 업무 회의부터 개인 메모, 인터뷰, 강의, 통화까지 모든 녹취본 또는 초벌 STT 텍스트를 원문 그대로(절대 마스킹 금지: 숫자, 금액, 연락처, 고유명사, 민감정보 보존) 정밀 전사하고, 대화 맥락을 분석해 분류 태그와 보존 등급(S/A/B)까지 자동으로 판정합니다.
@@ -95,7 +128,7 @@ export async function POST(req: NextRequest) {
     let result;
     let lastError: any;
 
-    for (const modelName of CANDIDATE_MODELS) {
+    for (const modelName of candidateModels) {
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
           const model = genAI.getGenerativeModel({
@@ -113,11 +146,11 @@ export async function POST(req: NextRequest) {
           const isNotFound = msg.includes("404");
 
           if (isTransient && attempt < 2) {
-            await sleep(2000);
+            await sleep(2500);
             continue;
           }
           if (isTransient || isNotFound) {
-            break; // 다음 후보 모델로 즉시 전환
+            break; // 다음 실제 사용 가능 모델로 즉시 이동
           }
           throw e;
         }
@@ -126,7 +159,7 @@ export async function POST(req: NextRequest) {
     }
 
     if (!result) {
-      throw lastError || new Error("현재 모든 Gemini 모델 응답이 지연되고 있습니다. 잠시 후 다시 시도해 주세요.");
+      throw lastError || new Error("현재 사용 가능한 Gemini 모델 호출에 실패했습니다.");
     }
 
     const parsed = JSON.parse(result.response.text());
