@@ -483,7 +483,6 @@ export default function TranscriptArchitectPage() {
                   generationConfig: {
                     maxOutputTokens: 65536,
                     temperature: 0.2,
-                    thinkingConfig: { thinkingBudget: 0 },
                   },
                 }),
               }
