@@ -1,6 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
+const CANDIDATE_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.5-flash",
+  "gemini-3-flash",
+];
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
@@ -21,17 +29,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "GEMINI_API_KEY가 설정되지 않았습니다." }, { status: 400 });
     }
 
+    if (!fileUri && !rawText) {
+      return NextResponse.json({ error: "오디오 파일 또는 텍스트를 업로드하세요." }, { status: 400 });
+    }
+
     const genAI = new GoogleGenerativeAI(apiKey);
-    const model = genAI.getGenerativeModel({
-      model: "gemini-3.5-flash-lite",
-      generationConfig: {
-        responseMimeType: "application/json",
-      },
-    });
 
     const systemPrompt = `당신은 'Transcript Architect'입니다.
 업무 회의부터 개인 메모, 인터뷰, 강의, 통화까지 모든 녹취본 또는 초벌 STT 텍스트를 원문 그대로(절대 마스킹 금지: 숫자, 금액, 연락처, 고유명사, 민감정보 보존) 정밀 전사하고, 대화 맥락을 분석해 분류 태그와 보존 등급(S/A/B)까지 자동으로 판정합니다.
-주의: title과 subtitle에는 절대로 줄바꿈(\n)을 넣지 말고 한 줄 문장으로 작성하세요.
+주의: title과 subtitle에는 절대로 줄바꿈(\\n)을 넣지 말고 한 줄 문장으로 작성하세요.
 
 [보존 등급(retentionGrade) 판정 기준]
 - "S" (영구보존): 계약/법무/재무 의사결정, 핵심 사업 전략, 주요 거래처·병원(클래스원의원, 르샤인 등) 공식 합의, 장기 자산 가치가 있는 인터뷰·강의
@@ -74,21 +80,53 @@ export async function POST(req: NextRequest) {
   ]
 }`;
 
-    let result;
-    if (fileUri) {
-      result = await model.generateContent([
-        systemPrompt,
-        {
-          fileData: {
-            fileUri,
-            mimeType: fileMimeType || "audio/mp4",
+    const contents = fileUri
+      ? [
+          systemPrompt,
+          {
+            fileData: {
+              fileUri,
+              mimeType: fileMimeType || "audio/mp4",
+            },
           },
-        },
-      ]);
-    } else if (rawText) {
-      result = await model.generateContent([systemPrompt, `초벌 텍스트:\n${rawText}`]);
-    } else {
-      return NextResponse.json({ error: "오디오 파일 또는 텍스트를 업로드하세요." }, { status: 400 });
+        ]
+      : [systemPrompt, `초벌 텍스트:\n${rawText}`];
+
+    let result;
+    let lastError: any;
+
+    for (const modelName of CANDIDATE_MODELS) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const model = genAI.getGenerativeModel({
+            model: modelName,
+            generationConfig: {
+              responseMimeType: "application/json",
+            },
+          });
+          result = await model.generateContent(contents);
+          break;
+        } catch (e: any) {
+          lastError = e;
+          const msg = String(e?.message || "");
+          const isTransient = msg.includes("503") || msg.includes("429") || msg.includes("overloaded");
+          const isNotFound = msg.includes("404");
+
+          if (isTransient && attempt < 2) {
+            await sleep(2000);
+            continue;
+          }
+          if (isTransient || isNotFound) {
+            break; // 다음 후보 모델로 즉시 전환
+          }
+          throw e;
+        }
+      }
+      if (result) break;
+    }
+
+    if (!result) {
+      throw lastError || new Error("현재 모든 Gemini 모델 응답이 지연되고 있습니다. 잠시 후 다시 시도해 주세요.");
     }
 
     const parsed = JSON.parse(result.response.text());
