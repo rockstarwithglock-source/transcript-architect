@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Transcript Architect",
-  description: "음성 녹취 전사, 실시간 Speaker Lock 및 Notion 아카이브",
+  description: "Single-Pass 녹취 전사 · 자동 분류 · GDrive 등급별 자동 적재 · Notion 아카이브",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

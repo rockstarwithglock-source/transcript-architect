@@ -9,6 +9,12 @@ function chunkText(text: string, size = 1900): string[] {
   return chunks.length ? chunks : [""];
 }
 
+const GRADE_LABEL: Record<string, string> = {
+  S: "S_영구보존",
+  A: "A_1년보관",
+  B: "B_6개월정리",
+};
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
@@ -17,6 +23,7 @@ export async function POST(req: NextRequest) {
       attendeesText,
       mainAttr,
       subAttr,
+      retentionGrade,
       gdriveUrl,
       note,
       data,
@@ -41,10 +48,10 @@ export async function POST(req: NextRequest) {
     const cleanTitle = (data.title || "무제 녹취록").replace(/\r?\n/g, " ").trim();
     const cleanSubtitle = (data.subtitle || "").replace(/\r?\n/g, " ").trim();
     const isoDate = date ? new Date(date.replace(" ", "T") + "+09:00").toISOString() : new Date().toISOString();
+    const gradeTag = `[등급: ${GRADE_LABEL[retentionGrade] || retentionGrade || "A_1년보관"}]`;
     const kwTags = (data.keywords || []).map((k: string) => `#${k.replace(/^#/, "")}`).join(" ");
-    const combinedNote = [note, kwTags].filter(Boolean).join(" | ");
+    const combinedNote = [gradeTag, note, kwTags].filter(Boolean).join(" | ");
 
-    // '내용' 컬럼: 핵심 요약 + Action Item 요약본 저장
     const bulletText = (data.summaryBullets || []).map((b: string) => `• ${b}`).join("\n");
     const actionText = (data.actionItems || [])
       .map((a: any) => `□ [${resolveSpeaker(a.assignee) || a.assignee}] ${a.task} (${a.due})`)
@@ -60,7 +67,7 @@ export async function POST(req: NextRequest) {
             {
               type: "text",
               text: {
-                content: `날짜: ${date} | 참석 인원: ${attendeesText} | 속성: ${mainAttr} > ${subAttr || "미지정"} | URL: ${gdriveUrl || "미입력"}`,
+                content: `날짜: ${date} | 참석 인원: ${attendeesText} | 속성: ${mainAttr} > ${subAttr || "미지정"} | 보존등급: ${GRADE_LABEL[retentionGrade] || retentionGrade} | URL: ${gdriveUrl || "텍스트 전용"}`,
               },
             },
           ],
@@ -137,7 +144,6 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 실제 Notion DB 컬럼명에 정확히 1:1 매핑 (Summary는 Notion AI 자동생성 속성이므로 API 전송에서 제외)
     const firstBatch = children.slice(0, 100);
     const created: any = await notion.pages.create({
       parent: { database_id: dbId },
@@ -149,7 +155,7 @@ export async function POST(req: NextRequest) {
         "참석인원": { rich_text: [{ text: { content: attendeesText || "" } }] },
         "내용": { rich_text: [{ text: { content: contentColumnText } }] },
         ...(gdriveUrl ? { "URL": { url: gdriveUrl } } : {}),
-        ...(combinedNote ? { "비고": { rich_text: [{ text: { content: combinedNote.slice(0, 1900) } }] } } : {}),
+        "비고": { rich_text: [{ text: { content: combinedNote.slice(0, 1900) } }] },
       },
       children: firstBatch,
     });

@@ -3,6 +3,9 @@
     "src/app/api/transcribe/route.ts": {
       "maxDuration": 60
     },
+    "src/app/api/gdrive/route.ts": {
+      "maxDuration": 30
+    },
     "src/app/api/notion/route.ts": {
       "maxDuration": 30
     }

@@ -3,22 +3,25 @@ import { GoogleGenerativeAI } from "@google/generative-ai";
 
 export async function POST(req: NextRequest) {
   try {
-    const formData = await req.formData();
-    const file = formData.get("file") as File | null;
-    const rawText = formData.get("rawText") as string | null;
-    const date = (formData.get("date") as string) || "";
-    const attendees = (formData.get("attendees") as string) || "";
-    const mainAttr = (formData.get("mainAttr") as string) || "";
-    const subAttr = (formData.get("subAttr") as string) || "";
-    const gdriveUrl = (formData.get("gdriveUrl") as string) || "";
-    const note = (formData.get("note") as string) || "";
-    const customApiKey = (formData.get("geminiApiKey") as string) || process.env.GEMINI_API_KEY;
+    const body = await req.json();
+    const {
+      fileUri,
+      fileMimeType,
+      rawText,
+      date,
+      mainAttr,
+      subAttr,
+      attendees,
+      note,
+      geminiApiKey,
+    } = body;
 
-    if (!customApiKey) {
+    const apiKey = geminiApiKey || process.env.GEMINI_API_KEY || "";
+    if (!apiKey) {
       return NextResponse.json({ error: "GEMINI_API_KEY가 설정되지 않았습니다." }, { status: 400 });
     }
 
-    const genAI = new GoogleGenerativeAI(customApiKey);
+    const genAI = new GoogleGenerativeAI(apiKey);
     const model = genAI.getGenerativeModel({
       model: "gemini-2.5-flash",
       generationConfig: {
@@ -27,19 +30,27 @@ export async function POST(req: NextRequest) {
     });
 
     const systemPrompt = `당신은 'Transcript Architect'입니다.
-업무 회의부터 개인 메모, 인터뷰, 강의, 통화까지 모든 녹취본 또는 초벌 STT 텍스트를 원문 그대로(절대 마스킹 금지: 숫자, 금액, 연락처, 고유명사, 민감정보 보존) 정밀 전사하고 구조화합니다.
+업무 회의부터 개인 메모, 인터뷰, 강의, 통화까지 모든 녹취본 또는 초벌 STT 텍스트를 원문 그대로(절대 마스킹 금지: 숫자, 금액, 연락처, 고유명사, 민감정보 보존) 정밀 전사하고, 대화 맥락을 분석해 분류 태그와 보존 등급(S/A/B)까지 자동으로 판정합니다.
 주의: title과 subtitle에는 절대로 줄바꿈(\n)을 넣지 말고 한 줄 문장으로 작성하세요.
 
-[입력 메타데이터]
-- 날짜/일시: ${date}
-- 참석 인원 힌트: ${attendees || "미지정 (대화 맥락으로 화자1, 화자2 구분)"}
-- 속성(대분류): ${mainAttr}
-- 프로젝트 구분: ${subAttr}
-- GDrive URL: ${gdriveUrl}
-- 비고/노션 작업경로: ${note}
+[보존 등급(retentionGrade) 판정 기준]
+- "S" (영구보존): 계약/법무/재무 의사결정, 핵심 사업 전략, 주요 거래처·병원(클래스원의원, 르샤인 등) 공식 합의, 장기 자산 가치가 있는 인터뷰·강의
+- "A" (1년보관): 일반 프로젝트 진행 점검, 캠페인·콘텐츠 실무 회의, 정기 미팅
+- "B" (6개월정리): 단순 일정 조율, 일회성 짧은 통화, 휘발성 개인 음성 메모, 테스트 녹음
+
+[사용자 입력 힌트 (비어 있으면 대화 내용을 분석해 스스로 추론할 것)]
+- 날짜/일시: ${date || "미입력"}
+- 속성 힌트: ${mainAttr || "자동 추론 (SC 프로젝트, FMO 프로젝트, 개인일정, 통화 중 택 1)"}
+- 프로젝트 구분 힌트: ${subAttr || "자동 추론 (예: 클래스원의원, 르샤인, 마그마의원, FOIN, 북클럽, 개인 등)"}
+- 참석 인원 힌트: ${attendees || "자동 추론 (대화 내 호칭/직급 기반)"}
+- 비고/노션 작업경로: ${note || "없음"}
 
 [출력 JSON 스키마 - 반드시 이 구조로만 응답]
 {
+  "detectedMainAttr": "SC 프로젝트 | FMO 프로젝트 | 개인일정 | 통화 중 가장 적합한 1개",
+  "detectedSubAttr": "대화에서 파악된 핵심 프로젝트/브랜드/주제명 (짧은 명사형)",
+  "retentionGrade": "S | A | B 중 1개",
+  "retentionReason": "해당 보존 등급을 부여한 1줄 근거",
   "title": "[주제] 메인 타이틀 (줄바꿈 없는 단일 행)",
   "subtitle": "핵심 의제 및 결론 한 줄 요약 (줄바꿈 없는 단일 행)",
   "keywords": ["키워드1", "키워드2", "키워드3"],
@@ -64,15 +75,13 @@ export async function POST(req: NextRequest) {
 }`;
 
     let result;
-    if (file && file.size > 0) {
-      const arrayBuffer = await file.arrayBuffer();
-      const base64Data = Buffer.from(arrayBuffer).toString("base64");
+    if (fileUri) {
       result = await model.generateContent([
         systemPrompt,
         {
-          inlineData: {
-            data: base64Data,
-            mimeType: file.type || "audio/mp4",
+          fileData: {
+            fileUri,
+            mimeType: fileMimeType || "audio/mp4",
           },
         },
       ]);
@@ -85,6 +94,7 @@ export async function POST(req: NextRequest) {
     const parsed = JSON.parse(result.response.text());
     if (parsed.title) parsed.title = parsed.title.replace(/\r?\n/g, " ").trim();
     if (parsed.subtitle) parsed.subtitle = parsed.subtitle.replace(/\r?\n/g, " ").trim();
+    if (!["S", "A", "B"].includes(parsed.retentionGrade)) parsed.retentionGrade = "A";
     return NextResponse.json(parsed);
   } catch (err: any) {
     console.error("Transcribe error:", err);

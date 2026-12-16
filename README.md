@@ -1,12 +1,7 @@
-# Transcript Architect v4
+# Transcript Architect v7 (Single-Pass 파이프라인)
 
-## Notion 데이터베이스 속성(Property) 규격
-- `제목` (제목 / Title)
-- `날짜` (날짜 / Date)
-- `속성` (선택 / Select)
-- `프로젝트 구분` (선택 / Select)
-- `참석인원` (텍스트 / Rich Text)
-- `내용` (텍스트 / Rich Text)
-- `Summary` (Notion AI 자동 요약 속성 - API 전송 제외)
-- `URL` (URL)
-- `비고` (텍스트 / Rich Text)
+## 실행 파이프라인
+1. **업로드:** 오디오 파일(.m4a, .mp3, .wav) 또는 선택적 힌트(화자·주제·초벌 텍스트) 입력
+2. **AI 전사 & 자동 분류:** 원문 충실 전사 + `속성` + `프로젝트 구분` + `보존등급(S/A/B)` 자동 산출
+3. **Speaker Lock:** 화자 이름 일괄 동기화
+4. **원클릭 아카이브 저장:** 개인 Google Drive 등급별 폴더(`S_영구보존`, `A_1년보관`, `B_6개월정리`) 자동 업로드 → 공유 링크와 보존등급을 포함해 개인 Notion Master DB 적재
