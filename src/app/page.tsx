@@ -15,6 +15,8 @@ const RETENTION_GRADES = [
   { value: "B", label: "B등급 · 6개월정리 (B_6개월정리)" },
 ];
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 function parseDateFromFilename(filename: string): string | null {
   const match = filename.match(/(\d{2})(\d{2})(\d{2})[_-](\d{2})(\d{2})/);
   if (!match) return null;
@@ -26,6 +28,42 @@ function parseDateFromFilename(filename: string): string | null {
   const minute = parseInt(min, 10);
   if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) return null;
   return `${year}-${mm}-${dd}T${hh}:${min}`;
+}
+
+async function resolveAvailableModelsClient(apiKey: string): Promise<string[]> {
+  const fallback = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"];
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+    );
+    if (!res.ok) return fallback;
+    const data = await res.json();
+    const models: string[] = (data.models || [])
+      .filter(
+        (m: any) =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes("generateContent") &&
+          typeof m.name === "string" &&
+          m.name.includes("gemini") &&
+          !m.name.includes("embedding") &&
+          !m.name.includes("vision") &&
+          !m.name.includes("image") &&
+          !m.name.includes("tts")
+      )
+      .map((m: any) => m.name.replace(/^models\//, ""));
+
+    const prioritized = [
+      ...models.filter((n) => n.includes("3.5-flash") && !n.includes("lite")),
+      ...models.filter((n) => n.includes("3.5-flash-lite")),
+      ...models.filter((n) => n.includes("flash") && !n.includes("3.5")),
+      ...models.filter((n) => n.includes("pro")),
+    ];
+
+    const unique = Array.from(new Set(prioritized));
+    return unique.length > 0 ? unique : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 async function uploadToGeminiFilesDirect(file: File, apiKey: string): Promise<{ fileUri: string; mimeType: string }> {
@@ -73,6 +111,156 @@ async function uploadToGeminiFilesDirect(file: File, apiKey: string): Promise<{ 
   if (!uri) throw new Error("업로드된 파일 URI를 찾을 수 없습니다.");
 
   return { fileUri: uri, mimeType: fileInfo?.file?.mimeType || mimeType };
+}
+
+// 채팅창(transcript-architect 스킬)과 동일한 고밀도 마크다운 자유 텍스트를 직접 파싱 (JSON 압축/잘림 원천 차단)
+function parseStructuredMarkdown(md: string) {
+  const getMeta = (key: string) => {
+    const m = md.match(new RegExp(`^\\[${key}\\]\\s*(.+)$`, "m"));
+    return m ? m[1].trim() : "";
+  };
+
+  const detectedMainAttr = getMeta("ATTR") || "SC 프로젝트";
+  const detectedSubAttr = getMeta("SUB_ATTR") || "";
+  const rawGrade = getMeta("GRADE").toUpperCase();
+  const retentionGrade = ["S", "A", "B"].includes(rawGrade) ? rawGrade : "A";
+  const retentionReason = getMeta("GRADE_REASON") || "";
+  const title = (getMeta("TITLE") || "무제 녹취록").replace(/\r?\n/g, " ").trim();
+  const subtitle = (getMeta("SUBTITLE") || "").replace(/\r?\n/g, " ").trim();
+  const keywordsRaw = getMeta("KEYWORDS");
+  const keywords = keywordsRaw
+    ? keywordsRaw
+        .split(/[,\s]+/)
+        .map((k) => k.replace(/^#/, "").trim())
+        .filter(Boolean)
+    : [];
+
+  // [SUMMARY_PARAGRAPH] ... [SUMMARY_BULLETS]
+  const summaryParaMatch = md.match(/\[SUMMARY_PARAGRAPH\]([\s\S]*?)(?=\[SUMMARY_BULLETS\]|\[ACTION_ITEMS\]|\[SPEAKERS\]|\[TRANSCRIPT\]|$)/);
+  const summaryParagraph = summaryParaMatch ? summaryParaMatch[1].trim() : "";
+
+  const bulletsMatch = md.match(/\[SUMMARY_BULLETS\]([\s\S]*?)(?=\[ACTION_ITEMS\]|\[SPEAKERS\]|\[TRANSCRIPT\]|$)/);
+  const summaryBullets = bulletsMatch
+    ? bulletsMatch[1]
+        .split("\n")
+        .map((l) => l.replace(/^[-*•]\s*/, "").trim())
+        .filter(Boolean)
+    : [];
+
+  const actionsMatch = md.match(/\[ACTION_ITEMS\]([\s\S]*?)(?=\[SPEAKERS\]|\[TRANSCRIPT\]|$)/);
+  const actionItems: { assignee: string; task: string; due: string }[] = [];
+  if (actionsMatch) {
+    for (const line of actionsMatch[1].split("\n")) {
+      const clean = line.replace(/^[-*•]\s*/, "").trim();
+      if (!clean) continue;
+      // 형식: [담당자] 할 일 내용 | 기한
+      const m = clean.match(/^\[([^\]]+)\]\s*(.+?)(?:\s*\|\s*(.+))?$/);
+      if (m) {
+        actionItems.push({
+          assignee: m[1].trim(),
+          task: m[2].trim(),
+          due: (m[3] || "미정").trim(),
+        });
+      } else {
+        actionItems.push({ assignee: "담당자", task: clean, due: "미정" });
+      }
+    }
+  }
+
+  const speakersMatch = md.match(/\[SPEAKERS\]([\s\S]*?)(?=\[TRANSCRIPT\]|$)/);
+  const speakerLabelToId: Record<string, string> = {};
+  const speakers: { id: string; label: string; sampleQuote: string }[] = [];
+  if (speakersMatch) {
+    let idx = 1;
+    for (const line of speakersMatch[1].split("\n")) {
+      const clean = line.replace(/^[-*•]\s*/, "").trim();
+      if (!clean) continue;
+      // 형식: SPK_1 | 추정 이름 | 대표 발언
+      const parts = clean.split("|").map((p) => p.trim());
+      if (parts.length >= 2) {
+        const id = parts[0].startsWith("SPK_") ? parts[0] : `SPK_${idx}`;
+        const label = parts[1];
+        const sampleQuote = parts[2] || "";
+        speakers.push({ id, label, sampleQuote });
+        speakerLabelToId[id] = id;
+        speakerLabelToId[label] = id;
+        idx++;
+      }
+    }
+  }
+
+  const transcriptMatch = md.match(/\[TRANSCRIPT\]([\s\S]*)$/);
+  const transcriptBody = transcriptMatch ? transcriptMatch[1].trim() : md;
+
+  const sections: {
+    index: string;
+    timeRange: string;
+    topic: string;
+    utterances: { speakerId: string; text: string }[];
+  }[] = [];
+
+  let currentSec: {
+    index: string;
+    timeRange: string;
+    topic: string;
+    utterances: { speakerId: string; text: string }[];
+  } | null = null;
+
+  for (const rawLine of transcriptBody.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // 섹션 헤더: ### 01. [00:00 ~ 05:30] 소주제
+    const secMatch = line.match(/^#{2,4}\s*(\d+)[.)]?\s*\[([^\]]+)\]\s*(.+)$/);
+    if (secMatch) {
+      if (currentSec) sections.push(currentSec);
+      currentSec = {
+        index: secMatch[1].padStart(2, "0"),
+        timeRange: secMatch[2].trim(),
+        topic: secMatch[3].trim(),
+        utterances: [],
+      };
+      continue;
+    }
+
+    // 발화 라인: - **SPK_1 :** 내용 또는 - SPK_1 : 내용
+    const uttMatch = line.match(/^(?:[-*•]\s*)?(?:\*\*)?([^:*\n]+?)(?:\*\*)?\s*:\s*(.+)$/);
+    if (uttMatch) {
+      if (!currentSec) {
+        currentSec = { index: "01", timeRange: "00:00 ~ 종료", topic: "전체 대화 기록", utterances: [] };
+      }
+      const rawSpk = uttMatch[1].trim();
+      const text = uttMatch[2].trim();
+      let speakerId = speakerLabelToId[rawSpk];
+      if (!speakerId) {
+        const newId = `SPK_${speakers.length + 1}`;
+        speakers.push({ id: newId, label: rawSpk, sampleQuote: text.slice(0, 60) });
+        speakerLabelToId[rawSpk] = newId;
+        speakerLabelToId[newId] = newId;
+        speakerId = newId;
+      }
+      currentSec.utterances.push({ speakerId, text });
+    } else if (currentSec && currentSec.utterances.length > 0) {
+      // 이전 발화의 연속 줄바꿈 텍스트 이어붙이기
+      currentSec.utterances[currentSec.utterances.length - 1].text += " " + line.replace(/^[-*•]\s*/, "");
+    }
+  }
+  if (currentSec) sections.push(currentSec);
+
+  return {
+    detectedMainAttr,
+    detectedSubAttr,
+    retentionGrade,
+    retentionReason,
+    title,
+    subtitle,
+    keywords,
+    summaryParagraph,
+    summaryBullets,
+    actionItems,
+    speakers,
+    sections,
+  };
 }
 
 async function uploadToGoogleDriveDirect(
@@ -150,6 +338,7 @@ export default function TranscriptArchitectPage() {
 
   const [loading, setLoading] = useState(false);
   const [loadingStep, setLoadingStep] = useState("");
+  const [streamingPreview, setStreamingPreview] = useState("");
   const [savingPipeline, setSavingPipeline] = useState(false);
   const [savingStep, setSavingStep] = useState("");
   const [error, setError] = useState("");
@@ -193,6 +382,7 @@ export default function TranscriptArchitectPage() {
     return result.speakers.map((s: any) => speakerMap[s.id] || s.label).join(", ");
   }, [result, speakerMap, attendeesInput]);
 
+  // 브라우저에서 Gemini API를 직접 스트리밍 호출 -> Vercel 60초 타임아웃 제거 + 채팅창과 100% 동일한 무압축 전문 생성
   const handleTranscribe = async () => {
     if (!file && !rawText.trim()) {
       setError("음성 파일(.m4a, .mp3, .wav)을 선택하거나 초벌 텍스트를 입력하세요.");
@@ -200,86 +390,201 @@ export default function TranscriptArchitectPage() {
     }
     setError("");
     setNotionPageUrl("");
+    setStreamingPreview("");
     setLoading(true);
-    setLoadingStep("준비 중...");
+    setLoadingStep("API 연결 확인 중...");
 
     try {
-      let res: Response;
-
-      if (file) {
-        setLoadingStep("1/2 오디오 파일 전송 중 (대용량 지원)...");
-        let activeKey = geminiApiKey;
-        if (!activeKey) {
-          const tokenRes = await fetch("/api/upload-token", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({}),
-          });
-          const tokenJson = await tokenRes.json();
-          if (!tokenRes.ok) throw new Error(tokenJson.error || "API 키 확인 실패");
-          activeKey = tokenJson.apiKey;
-        }
-
-        const uploaded = await uploadToGeminiFilesDirect(file, activeKey);
-
-        setLoadingStep("2/2 AI 정밀 전사 · 화자 분리 · 보존등급 산출 중...");
-        res = await fetch("/api/transcribe", {
+      let activeKey = geminiApiKey.trim();
+      if (!activeKey) {
+        const tokenRes = await fetch("/api/upload-token", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            fileUri: uploaded.fileUri,
-            fileMimeType: uploaded.mimeType,
-            date: date.replace("T", " "),
-            attendees: attendeesInput,
-            mainAttr,
-            subAttr,
-            note,
-            geminiApiKey: activeKey,
-          }),
+          body: JSON.stringify({}),
+        });
+        const tokenJson = await tokenRes.json();
+        if (!tokenRes.ok) throw new Error(tokenJson.error || "API 키 확인 실패");
+        activeKey = tokenJson.apiKey.trim();
+      }
+
+      let uploaded: { fileUri: string; mimeType: string } | null = null;
+      if (file) {
+        setLoadingStep("1/2 오디오 파일 직접 전송 중 (대용량 지원)...");
+        uploaded = await uploadToGeminiFilesDirect(file, activeKey);
+      }
+
+      setLoadingStep("2/2 고밀도 전문 전사 및 구조화 분석 중 (타임아웃 없음)...");
+      const candidateModels = await resolveAvailableModelsClient(activeKey);
+
+      const promptText = `당신은 'Transcript Architect'입니다.
+첨부된 녹음 파일(또는 초벌 텍스트)의 처음(00:00)부터 종료 시점까지 단 하나의 핵심 논점이나 발언도 임의로 생략·축약('...' 처리 절대 금지)하지 않고, 컨설팅 보고서 수준의 구조화된 요약과 전체 시간대별 정밀 전사본을 작성합니다.
+
+[절대 준수 원칙]
+1. **완전 전사 (No Truncation / No Skipping):** 오디오 시작부터 끝까지 전체 러닝타임을 빠짐없이 커버하세요. 대화를 몇 줄로 뭉뚱그리지 말고, 화자가 바뀔 때마다 실제 발언의 맥락, 수치(금액, 비율, 일정, 인원), 고유명사, 논거가 온전히 살아나도록 구어체 문장을 매끄럽게 정제해 기록하세요.
+2. **화자 분리 정밀화:** 목소리 톤, 호칭, 역할을 구분해 SPK_1, SPK_2, SPK_3... 로 세분화하세요.
+3. **고밀도 요약 & 주체별 Action Item:** 핵심 방향성, 타겟/수가 전략, 마케팅/채널 운영, 인력/프로세스 등 쟁점별 합의 사항(구체적 수치 필수 포함)과 주체별 실행 과제를 빠짐없이 정리하세요.
+4. **엄격한 출력 태그 준수:** 아래 출력 포맷의 대괄호 태그([ATTR], [SUB_ATTR], [GRADE], [GRADE_REASON], [TITLE], [SUBTITLE], [KEYWORDS], [SUMMARY_PARAGRAPH], [SUMMARY_BULLETS], [ACTION_ITEMS], [SPEAKERS], [TRANSCRIPT])를 정확히 지켜 마크다운으로 출력하세요. JSON 코드블록은 쓰지 마세요.
+
+[보존 등급(GRADE) 판정 기준]
+- S : 계약/법무/재무/수수료 정책, 핵심 사업 전략, 주요 거래처·병원 공식 합의, 장기 자산 가치 기록
+- A : 일반 프로젝트 진행 점검, 캠페인·콘텐츠 실무 회의, 정기 미팅
+- B : 단순 일정 조율, 일회성 짧은 통화, 휘발성 개인 음성 메모, 테스트 녹음
+
+[사용자 입력 힌트]
+- 날짜/일시: ${date.replace("T", " ")}
+- 속성 힌트: ${mainAttr || "자동 추론 (SC 프로젝트, FMO 프로젝트, 개인일정, 통화 중 택 1)"}
+- 프로젝트 구분 힌트: ${subAttr || "자동 추론"}
+- 참석 인원 힌트: ${attendeesInput || "자동 추론"}
+- 비고 메모: ${note || "없음"}
+
+[출력 포맷 - 반드시 이 태그 구조로 출력]
+[ATTR] SC 프로젝트 | FMO 프로젝트 | 개인일정 | 통화 중 1개
+[SUB_ATTR] 핵심 프로젝트 또는 주제명 (짧은 명사형)
+[GRADE] S | A | B 중 1개
+[GRADE_REASON] 보존 등급 판정 근거 1줄
+[TITLE] [주제] 메인 타이틀 (줄바꿈 없는 한 줄)
+[SUBTITLE] 핵심 의제 및 결론 한 줄 요약 (줄바꿈 없는 한 줄)
+[KEYWORDS] 키워드1, 키워드2, 키워드3, 키워드4, 키워드5
+
+[SUMMARY_PARAGRAPH]
+전체 회의의 핵심 방향성, 합의된 수치/정책, 최종 결론을 담은 3~4문장 압축 보고
+
+[SUMMARY_BULLETS]
+- **[핵심 방향성]** 구체적 합의 내용 및 수치
+- **[타겟/수가 전략]** 구체적 합의 내용 및 수치
+- **[마케팅/채널 운영]** 구체적 합의 내용 및 수치
+- **[인력/프로세스]** 구체적 합의 내용 및 수치
+
+[ACTION_ITEMS]
+- [담당 주체 또는 이름] 구체적 실행 과제 및 세부 조건 | 기한 또는 조건
+
+[SPEAKERS]
+- SPK_1 | 추정 이름 또는 역할 (예: 김소망, 병원 측 A 등) | 해당 화자의 대표 발언 1줄
+- SPK_2 | 추정 이름 또는 역할 | 해당 화자의 대표 발언 1줄
+
+[TRANSCRIPT]
+### 01. [00:00 ~ 05:30] 구간별 소주제
+- **SPK_1 :** 생략 없이 정제된 전체 발언 내용
+- **SPK_2 :** 생략 없이 정제된 전체 발언 내용
+`;
+
+      const parts: any[] = [{ text: promptText }];
+      if (uploaded) {
+        parts.push({
+          file_data: {
+            file_uri: uploaded.fileUri,
+            mime_type: uploaded.mimeType,
+          },
         });
       } else {
-        setLoadingStep("텍스트 정밀 분석 · 자동 분류 · 보존등급 산출 중...");
-        res = await fetch("/api/transcribe", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            rawText,
-            date: date.replace("T", " "),
-            attendees: attendeesInput,
-            mainAttr,
-            subAttr,
-            note,
-            geminiApiKey,
-          }),
-        });
+        parts.push({ text: `초벌 텍스트:\n${rawText}` });
       }
 
-      const rawResponseText = await res.text();
-      let json: any;
-      try {
-        json = JSON.parse(rawResponseText);
-      } catch {
-        throw new Error(`서버 응답 오류 (${res.status}): ${rawResponseText.slice(0, 140)}`);
+      let fullMarkdown = "";
+      let lastError: any = null;
+
+      for (const modelName of candidateModels) {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            setLoadingStep(`AI 정밀 전사 스트리밍 중 (${modelName})...`);
+            const streamRes = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+                modelName
+              )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(activeKey)}`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  contents: [{ parts }],
+                  generationConfig: {
+                    maxOutputTokens: 65536,
+                    temperature: 0.2,
+                  },
+                }),
+              }
+            );
+
+            if (!streamRes.ok) {
+              const errText = await streamRes.text();
+              throw new Error(`(${streamRes.status}) ${errText}`);
+            }
+
+            const reader = streamRes.body?.getReader();
+            if (!reader) throw new Error("스트림 리더를 초기화할 수 없습니다.");
+
+            const decoder = new TextDecoder("utf-8");
+            let buffer = "";
+            let collected = "";
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split("\n");
+              buffer = lines.pop() || "";
+
+              for (const line of lines) {
+                if (!line.startsWith("data: ")) continue;
+                const jsonStr = line.slice(6).trim();
+                if (!jsonStr || jsonStr === "[DONE]") continue;
+                try {
+                  const chunk = JSON.parse(jsonStr);
+                  const chunkText =
+                    chunk?.candidates?.[0]?.content?.parts
+                      ?.map((p: any) => p.text || "")
+                      .join("") || "";
+                  if (chunkText) {
+                    collected += chunkText;
+                    setStreamingPreview(collected.slice(-320));
+                  }
+                } catch {}
+              }
+            }
+
+            if (!collected.trim()) {
+              throw new Error("빈 응답이 반환되었습니다.");
+            }
+            fullMarkdown = collected;
+            break;
+          } catch (e: any) {
+            lastError = e;
+            const msg = String(e?.message || "");
+            const isTransient = msg.includes("503") || msg.includes("429") || msg.includes("overloaded");
+            const isNotFound = msg.includes("404");
+
+            if (isTransient && attempt < 2) {
+              setLoadingStep(`서버 혼잡 감지, 3초 후 재시도 중 (${modelName})...`);
+              await sleep(3000);
+              continue;
+            }
+            if (isTransient || isNotFound) {
+              break;
+            }
+            throw e;
+          }
+        }
+        if (fullMarkdown) break;
       }
 
-      if (!res.ok) throw new Error(json.error || "전사 실패");
-
-      json.title = (json.title || "").replace(/\r?\n/g, " ").trim();
-      json.subtitle = (json.subtitle || "").replace(/\r?\n/g, " ").trim();
-
-      if (!mainAttr && json.detectedMainAttr) {
-        setMainAttr(MAIN_ATTRIBUTES.includes(json.detectedMainAttr) ? json.detectedMainAttr : MAIN_ATTRIBUTES[0]);
-      }
-      if (!subAttr && json.detectedSubAttr) {
-        setSubAttr(json.detectedSubAttr);
-      }
-      if (json.retentionGrade) {
-        setRetentionGrade(json.retentionGrade);
+      if (!fullMarkdown) {
+        throw lastError || new Error("현재 사용 가능한 Gemini 모델 호출에 실패했습니다.");
       }
 
-      setResult(json);
+      const parsed = parseStructuredMarkdown(fullMarkdown);
+
+      if (!mainAttr && parsed.detectedMainAttr) {
+        setMainAttr(MAIN_ATTRIBUTES.includes(parsed.detectedMainAttr) ? parsed.detectedMainAttr : MAIN_ATTRIBUTES[0]);
+      }
+      if (!subAttr && parsed.detectedSubAttr) {
+        setSubAttr(parsed.detectedSubAttr);
+      }
+      if (parsed.retentionGrade) {
+        setRetentionGrade(parsed.retentionGrade);
+      }
+
+      setResult(parsed);
       const initialMap: Record<string, string> = {};
-      (json.speakers || []).forEach((s: any) => {
+      (parsed.speakers || []).forEach((s: any) => {
         initialMap[s.id] = s.label;
       });
       setSpeakerMap(initialMap);
@@ -288,6 +593,7 @@ export default function TranscriptArchitectPage() {
     } finally {
       setLoading(false);
       setLoadingStep("");
+      setStreamingPreview("");
     }
   };
 
@@ -301,7 +607,6 @@ export default function TranscriptArchitectPage() {
     try {
       let finalGdriveUrl = gdriveUrl;
 
-      // 1. 오디오 파일이 있고 자동 업로드가 켜져 있으면 GDrive 보존등급 폴더에 먼저 자동 적재
       if (file && autoUploadGdrive && !finalGdriveUrl) {
         setSavingStep(`1/2 GDrive(${retentionGrade}등급 폴더) 오디오 업로드 중...`);
         const gdriveRes = await uploadToGoogleDriveDirect(
@@ -314,7 +619,6 @@ export default function TranscriptArchitectPage() {
         setGdriveFolderSaved(gdriveRes.folderName);
       }
 
-      // 2. 개인 Notion Master DB에 최종 저장
       setSavingStep("2/2 개인 Notion 아카이브 DB 저장 중...");
       const res = await fetch("/api/notion", {
         method: "POST",
@@ -457,7 +761,7 @@ ${sections}`;
               올리면 끝나는 단일 파이프라인.
             </h1>
             <p className="text-[19px] md:text-[21px] font-light text-[#7a7a7a] dark:text-[#a1a1a6]">
-              전사 · 자동 분류 · 보존등급(S/A/B) 판정 · GDrive 등급별 적재 · 개인 Notion 아카이브까지.
+              브라우저 직접 스트리밍 전사(무압축 전문) · 자동 분류 · GDrive 등급별 적재 · Notion 아카이브.
             </p>
           </div>
 
@@ -469,7 +773,7 @@ ${sections}`;
                   <p className="text-xs text-[#7a7a7a]">
                     {file
                       ? `${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB)`
-                      : "핸드폰 · 맥북 녹음본 선택 (대용량 무제한 지원)"}
+                      : "핸드폰 · 맥북 녹음본 선택 (장시간 대용량 무제한 지원)"}
                   </p>
                 </div>
                 <label className="px-5 py-2 rounded-full bg-[#0066cc] text-white text-sm cursor-pointer active:scale-95 transition text-center shrink-0">
@@ -573,6 +877,12 @@ ${sections}`;
               )}
             </div>
 
+            {streamingPreview && (
+              <div className="p-3 rounded-lg bg-black/5 dark:bg-white/5 text-xs text-[#7a7a7a] dark:text-[#a1a1a6] font-mono whitespace-pre-wrap max-h-28 overflow-hidden">
+                {streamingPreview}
+              </div>
+            )}
+
             {error && (
               <p className="text-sm text-red-500 font-medium break-all bg-red-500/10 p-3 rounded-lg">
                 {error}
@@ -585,7 +895,7 @@ ${sections}`;
                 disabled={loading}
                 className="w-full sm:w-auto px-8 py-3 rounded-full bg-[#0066cc] text-white text-[17px] font-normal active:scale-95 transition disabled:opacity-50"
               >
-                {loading ? loadingStep || "오디오 정밀 분석 중..." : "전사 · 자동 분류 · 보존등급 분석 시작"}
+                {loading ? loadingStep || "오디오 정밀 전사 스트리밍 중..." : "전사 · 자동 분류 · 보존등급 분석 시작"}
               </button>
             </div>
           </div>

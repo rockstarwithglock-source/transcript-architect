@@ -1,7 +1,6 @@
-# Transcript Architect v7 (Single-Pass 파이프라인)
+# Transcript Architect v8 (브라우저 직접 스트리밍 전사 · 무압축 전문 · Single-Pass 아카이브)
 
-## 실행 파이프라인
-1. **업로드:** 오디오 파일(.m4a, .mp3, .wav) 또는 선택적 힌트(화자·주제·초벌 텍스트) 입력
-2. **AI 전사 & 자동 분류:** 원문 충실 전사 + `속성` + `프로젝트 구분` + `보존등급(S/A/B)` 자동 산출
-3. **Speaker Lock:** 화자 이름 일괄 동기화
-4. **원클릭 아카이브 저장:** 개인 Google Drive 등급별 폴더(`S_영구보존`, `A_1년보관`, `B_6개월정리`) 자동 업로드 → 공유 링크와 보존등급을 포함해 개인 Notion Master DB 적재
+## v8 핵심 개선 사항
+1. **Vercel 60초 타임아웃 완전 제거:** 브라우저에서 Gemini API를 스트리밍(`streamGenerateContent`)으로 직접 호출하므로 40~90분 장시간 녹음도 중간에 잘리지 않습니다.
+2. **채팅창 수준 무압축 전문 추출:** JSON 출력 강제로 인한 본문 축약을 없애고, 구조화 마크다운 스트림을 실시간 파싱하여 `Speaker Lock`, `GDrive 등급별 자동 적재`, `개인 Notion Master DB 저장`과 100% 호환되도록 설계했습니다.
+3. **OAuth 환경변수 공백 자동 정제:** `.trim()` 처리를 추가해 복사 시 앞뒤 공백으로 인한 `invalid_grant` 오류를 방지합니다.

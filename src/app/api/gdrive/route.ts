@@ -7,9 +7,9 @@ const FOLDER_MAP: Record<string, string> = {
 };
 
 async function getAccessToken(): Promise<string> {
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
-  const refreshToken = process.env.GOOGLE_REFRESH_TOKEN;
+  const clientId = (process.env.GOOGLE_CLIENT_ID || "").trim();
+  const clientSecret = (process.env.GOOGLE_CLIENT_SECRET || "").trim();
+  const refreshToken = (process.env.GOOGLE_REFRESH_TOKEN || "").trim();
 
   if (!clientId || !clientSecret || !refreshToken) {
     throw new Error("GDrive 환경변수(GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN)가 누락되었습니다.");
@@ -71,7 +71,6 @@ async function getOrCreateSubFolder(
   return created.id;
 }
 
-// Step 1: 브라우저에서 직접 GDrive로 업로드할 수 있도록 Resumable Upload Session URL 발급 (4.5MB Vercel 제한 우회)
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
@@ -81,7 +80,6 @@ export async function POST(req: NextRequest) {
       const { fileId } = body;
       const accessToken = await getAccessToken();
 
-      // 링크가 있는 사용자 읽기 권한 부여
       await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/permissions`, {
         method: "POST",
         headers: {
@@ -108,7 +106,7 @@ export async function POST(req: NextRequest) {
     }
 
     const { fileName, mimeType, fileSize, retentionGrade, description } = body;
-    const rootFolderId = process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID;
+    const rootFolderId = (process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID || "").trim();
     if (!rootFolderId) {
       return NextResponse.json({ error: "GOOGLE_DRIVE_ROOT_FOLDER_ID가 설정되지 않았습니다." }, { status: 400 });
     }

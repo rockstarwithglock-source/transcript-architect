@@ -32,8 +32,8 @@ export async function POST(req: NextRequest) {
       notionDatabaseId,
     } = body;
 
-    const token = notionToken || process.env.NOTION_TOKEN;
-    const dbId = notionDatabaseId || process.env.NOTION_DATABASE_ID;
+    const token = (notionToken || process.env.NOTION_TOKEN || "").trim();
+    const dbId = (notionDatabaseId || process.env.NOTION_DATABASE_ID || "").trim();
 
     if (!token || !dbId) {
       return NextResponse.json(
