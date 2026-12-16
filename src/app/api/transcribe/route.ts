@@ -3,9 +3,8 @@ import { GoogleGenerativeAI } from "@google/generative-ai";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// 현재 API 키로 실제 호출 가능한 Flash/Pro 모델 목록을 Google API에서 실시간 조회
 async function resolveAvailableModels(apiKey: string): Promise<string[]> {
-  const fallback = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"];
+  const fallback = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"];
   try {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
@@ -26,10 +25,10 @@ async function resolveAvailableModels(apiKey: string): Promise<string[]> {
       )
       .map((m: any) => m.name.replace(/^models\//, ""));
 
-    // 최신 Flash 계열 우선 정렬 (3.5-flash-lite -> 3.5-flash -> 기타 flash -> pro 순)
+    // 장시간 오디오의 문맥 파악과 상세 전사 품질을 위해 3.5-flash를 1순위로 배치
     const prioritized = [
-      ...models.filter((n) => n.includes("3.5-flash-lite")),
       ...models.filter((n) => n.includes("3.5-flash") && !n.includes("lite")),
+      ...models.filter((n) => n.includes("3.5-flash-lite")),
       ...models.filter((n) => n.includes("flash") && !n.includes("3.5")),
       ...models.filter((n) => n.includes("pro")),
     ];
@@ -69,45 +68,60 @@ export async function POST(req: NextRequest) {
     const candidateModels = await resolveAvailableModels(apiKey);
 
     const systemPrompt = `당신은 'Transcript Architect'입니다.
-업무 회의부터 개인 메모, 인터뷰, 강의, 통화까지 모든 녹취본 또는 초벌 STT 텍스트를 원문 그대로(절대 마스킹 금지: 숫자, 금액, 연락처, 고유명사, 민감정보 보존) 정밀 전사하고, 대화 맥락을 분석해 분류 태그와 보존 등급(S/A/B)까지 자동으로 판정합니다.
-주의: title과 subtitle에는 절대로 줄바꿈(\\n)을 넣지 말고 한 줄 문장으로 작성하세요.
+녹음 파일의 처음부터 끝까지 단 하나의 핵심 논점이나 발언도 임의로 생략·축약('...' 처리 절대 금지)하지 않고, 컨설팅 보고서 수준의 구조화된 요약과 전체 시간대별 정밀 전사본을 작성합니다.
+
+[절대 준수 원칙]
+1. **완전 전사 (No Truncation / No Skipping):** 오디오 시작(00:00)부터 종료 시점까지 전체 러닝타임을 빠짐없이 커버하세요. 대화를 몇 줄로 뭉뚱그리지 말고, 화자가 바뀔 때마다 실제 발언의 맥락, 수치(금액, 비율, 일정, 인원), 고유명사, 논거가 온전히 살아나도록 구어체 문장을 매끄럽게 정제해 기록하세요.
+2. **화자 분리 정밀화:** 목소리 톤, 호칭, 역할(예: 본부장, 병원 측, SC 측 등)을 구분해 SPK_1, SPK_2, SPK_3... 로 세분화하세요. 한 사람이 말한 것처럼 뭉치지 마세요.
+3. **고밀도 요약 & 주체별 Action Item:**
+   - summaryParagraph: 핵심 방향성, 전환 가설, 합의된 숫자를 포함한 3~4문장 압축 보고.
+   - summaryBullets: [핵심 방향성], [타겟/수가 전략], [마케팅/채널 운영], [인력/프로세스] 등 주요 쟁점별 구체적 합의 사항을 5~8개 항목으로 상세 정리 (구체적 수치 필수 포함).
+   - actionItems: 실행 주체(예: 병원 측, SC 측, 또는 담당자명)별로 구체적 실행 과제와 조건·기한을 빠짐없이 도출.
+4. **단일 행 제목 규칙:** title과 subtitle에는 줄바꿈(\\n)을 넣지 마세요.
 
 [보존 등급(retentionGrade) 판정 기준]
-- "S" (영구보존): 계약/법무/재무 의사결정, 핵심 사업 전략, 주요 거래처·병원(클래스원의원, 르샤인 등) 공식 합의, 장기 자산 가치가 있는 인터뷰·강의
+- "S" (영구보존): 계약/법무/재무/수수료 정책, 핵심 사업 전략, 주요 거래처·병원 공식 합의, 장기 자산 가치가 있는 인터뷰·강의
 - "A" (1년보관): 일반 프로젝트 진행 점검, 캠페인·콘텐츠 실무 회의, 정기 미팅
 - "B" (6개월정리): 단순 일정 조율, 일회성 짧은 통화, 휘발성 개인 음성 메모, 테스트 녹음
 
-[사용자 입력 힌트 (비어 있으면 대화 내용을 분석해 스스로 추론할 것)]
+[사용자 입력 힌트]
 - 날짜/일시: ${date || "미입력"}
 - 속성 힌트: ${mainAttr || "자동 추론 (SC 프로젝트, FMO 프로젝트, 개인일정, 통화 중 택 1)"}
-- 프로젝트 구분 힌트: ${subAttr || "자동 추론 (예: 클래스원의원, 르샤인, 마그마의원, FOIN, 북클럽, 개인 등)"}
-- 참석 인원 힌트: ${attendees || "자동 추론 (대화 내 호칭/직급 기반)"}
+- 프로젝트 구분 힌트: ${subAttr || "자동 추론"}
+- 참석 인원 힌트: ${attendees || "자동 추론"}
 - 비고/노션 작업경로: ${note || "없음"}
 
 [출력 JSON 스키마 - 반드시 이 구조로만 응답]
 {
   "detectedMainAttr": "SC 프로젝트 | FMO 프로젝트 | 개인일정 | 통화 중 가장 적합한 1개",
-  "detectedSubAttr": "대화에서 파악된 핵심 프로젝트/브랜드/주제명 (짧은 명사형)",
+  "detectedSubAttr": "핵심 프로젝트/브랜드/주제명",
   "retentionGrade": "S | A | B 중 1개",
-  "retentionReason": "해당 보존 등급을 부여한 1줄 근거",
+  "retentionReason": "보존 등급 판정 근거 1줄",
   "title": "[주제] 메인 타이틀 (줄바꿈 없는 단일 행)",
   "subtitle": "핵심 의제 및 결론 한 줄 요약 (줄바꿈 없는 단일 행)",
-  "keywords": ["키워드1", "키워드2", "키워드3"],
-  "summaryParagraph": "전체 맥락과 핵심 결론을 압축한 2~3문장 서술형 요약",
-  "summaryBullets": ["핵심 요약 포인트 1", "핵심 요약 포인트 2", "핵심 요약 포인트 3"],
+  "keywords": ["키워드1", "키워드2", "키워드3", "키워드4", "키워드5"],
+  "summaryParagraph": "전체 회의의 핵심 방향성, 합의된 수치/정책, 최종 결론을 담은 3~4문장 요약",
+  "summaryBullets": [
+    "핵심 합의 및 논의 사항 1 (수치·조건 포함)",
+    "핵심 합의 및 논의 사항 2",
+    "핵심 합의 및 논의 사항 3",
+    "핵심 합의 및 논의 사항 4",
+    "핵심 합의 및 논의 사항 5"
+  ],
   "actionItems": [
-    { "assignee": "담당자", "task": "실행 과제 내용", "due": "YYYY-MM-DD 또는 미정" }
+    { "assignee": "담당 주체 또는 이름", "task": "구체적 실행 과제 및 세부 조건", "due": "YYYY-MM-DD 또는 기한/조건" }
   ],
   "speakers": [
-    { "id": "SPK_1", "label": "추정 이름 또는 화자 1", "sampleQuote": "화자 특징을 보여주는 대표 발언 1줄" }
+    { "id": "SPK_1", "label": "추정 이름 또는 역할 (예: 김소망, 병원 측 A 등)", "sampleQuote": "대표 발언 1줄" }
   ],
   "sections": [
     {
       "index": "01",
       "timeRange": "00:00 ~ 05:30",
-      "topic": "구간별 주제",
+      "topic": "구간별 소주제",
       "utterances": [
-        { "speakerId": "SPK_1", "text": "원문 충실 정제 전사 내용 (마스킹 절대 금지)" }
+        { "speakerId": "SPK_1", "text": "생략 없이 정제된 전체 발언 내용" },
+        { "speakerId": "SPK_2", "text": "생략 없이 정제된 전체 발언 내용" }
       ]
     }
   ]
@@ -135,6 +149,8 @@ export async function POST(req: NextRequest) {
             model: modelName,
             generationConfig: {
               responseMimeType: "application/json",
+              maxOutputTokens: 65536,
+              temperature: 0.2,
             },
           });
           result = await model.generateContent(contents);
@@ -150,7 +166,7 @@ export async function POST(req: NextRequest) {
             continue;
           }
           if (isTransient || isNotFound) {
-            break; // 다음 실제 사용 가능 모델로 즉시 이동
+            break;
           }
           throw e;
         }
