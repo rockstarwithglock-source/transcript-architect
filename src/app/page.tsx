@@ -142,10 +142,8 @@ function parseStructuredMarkdown(md: string) {
   const rawGrade = getMeta("GRADE").toUpperCase();
   const retentionGrade = ["S", "A", "B"].includes(rawGrade) ? rawGrade : "A";
   const retentionReason = getMeta("GRADE_REASON") || "";
-  const title = (getMeta("TITLE") || "무제 녹취록").replace(/?
-/g, " ").trim();
-  const subtitle = (getMeta("SUBTITLE") || "").replace(/?
-/g, " ").trim();
+  const title = (getMeta("TITLE") || "무제 녹취록").replace(/\r?\n/g, " ").trim();
+  const subtitle = (getMeta("SUBTITLE") || "").replace(/\r?\n/g, " ").trim();
   const keywordsRaw = getMeta("KEYWORDS");
   const keywords = keywordsRaw
     ? keywordsRaw
@@ -160,8 +158,7 @@ function parseStructuredMarkdown(md: string) {
   const bulletsMatch = md.match(/\[SUMMARY_BULLETS\]([\s\S]*?)(?=\[ACTION_ITEMS\]|\[SPEAKERS\]|\[TRANSCRIPT\]|$)/);
   const summaryBullets = bulletsMatch
     ? bulletsMatch[1]
-        .split("
-")
+        .split("\n")
         .map((l) => l.replace(/^[-*•]\s*/, "").trim())
         .filter(Boolean)
     : [];
@@ -169,8 +166,7 @@ function parseStructuredMarkdown(md: string) {
   const actionsMatch = md.match(/\[ACTION_ITEMS\]([\s\S]*?)(?=\[SPEAKERS\]|\[TRANSCRIPT\]|$)/);
   const actionItems: { assignee: string; task: string; due: string }[] = [];
   if (actionsMatch) {
-    for (const line of actionsMatch[1].split("
-")) {
+    for (const line of actionsMatch[1].split("\n")) {
       const clean = line.replace(/^[-*•]\s*/, "").trim();
       if (!clean) continue;
       const m = clean.match(/^\[([^\]]+)\]\s*(.+?)(?:\s*\|\s*(.+))?$/);
@@ -191,8 +187,7 @@ function parseStructuredMarkdown(md: string) {
   const speakers: { id: string; label: string; sampleQuote: string }[] = [];
   if (speakersMatch) {
     let idx = 1;
-    for (const line of speakersMatch[1].split("
-")) {
+    for (const line of speakersMatch[1].split("\n")) {
       const clean = line.replace(/^[-*•]\s*/, "").trim();
       if (!clean) continue;
       const parts = clean.split("|").map((p) => p.trim());
@@ -225,8 +220,7 @@ function parseStructuredMarkdown(md: string) {
     utterances: { speakerId: string; text: string }[];
   } | null = null;
 
-  for (const rawLine of transcriptBody.split("
-")) {
+  for (const rawLine of transcriptBody.split("\n")) {
     const line = rawLine.trim();
     if (!line) continue;
 
@@ -549,8 +543,7 @@ ${rawText}` });
             const { done, value } = await reader.read();
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("
-");
+            const lines = buffer.split("\n");
             buffer = lines.pop() || "";
 
             for (const line of lines) {
@@ -679,24 +672,19 @@ ${rawText}` });
   const generateMarkdown = () => {
     if (!result) return "";
     const kw = (result.keywords || []).map((k: string) => (k.startsWith("#") ? k : `#${k}`)).join(" ");
-    const bullets = (result.summaryBullets || []).map((b: string) => `  * ${b}`).join("
-");
+    const bullets = (result.summaryBullets || []).map((b: string) => `  * ${b}`).join("\n");
     const actions = (result.actionItems || [])
       .map((a: any) => `  * [ ] **[${speakerMap[a.assignee] || a.assignee}]** ${a.task} (기한: ${a.due})`)
-      .join("
-");
+      .join("\n");
     const sections = (result.sections || [])
       .map((sec: any) => {
         const utts = (sec.utterances || [])
           .map((u: any) => `* **${speakerMap[u.speakerId] || u.speakerId} :** ${u.text}`)
-          .join("
-");
+          .join("\n");
         return `#### ${sec.index}. [${sec.timeRange}] ${sec.topic}
 ${utts}`;
       })
-      .join("
-
-");
+      .join("\n\n");
 
     return `- **일시 :** ${date.replace("T", " ")}
 - **참석 인원 :** ${resolvedAttendees}
@@ -704,10 +692,8 @@ ${utts}`;
 - **원본 파일 경로(URL) :** ${gdriveUrl || "미입력"}
 - **비고 :** ${note || "미입력"}
 
-# **${result.title.replace(/?
-/g, " ")}**
-### **${result.subtitle.replace(/?
-/g, " ")}**
+# **${result.title.replace(/\r?\n/g, " ")}**
+### **${result.subtitle.replace(/\r?\n/g, " ")}**
 
 ---
 
@@ -1091,18 +1077,14 @@ ${sections}`;
               <div className="space-y-2">
                 <input
                   type="text"
-                  value={result.title.replace(/?
-/g, " ")}
-                  onChange={(e) => setResult({ ...result, title: e.target.value.replace(/?
-/g, " ") })}
+                  value={result.title.replace(/\r?\n/g, " ")}
+                  onChange={(e) => setResult({ ...result, title: e.target.value.replace(/\r?\n/g, " ") })}
                   className="w-full bg-transparent text-[26px] md:text-[32px] font-semibold tracking-tight leading-snug focus:outline-none border-b border-transparent focus:border-[#0066cc]"
                 />
                 <input
                   type="text"
-                  value={result.subtitle.replace(/?
-/g, " ")}
-                  onChange={(e) => setResult({ ...result, subtitle: e.target.value.replace(/?
-/g, " ") })}
+                  value={result.subtitle.replace(/\r?\n/g, " ")}
+                  onChange={(e) => setResult({ ...result, subtitle: e.target.value.replace(/\r?\n/g, " ") })}
                   className="w-full bg-transparent text-[18px] md:text-[20px] font-normal text-[#7a7a7a] dark:text-[#cccccc] leading-snug focus:outline-none border-b border-transparent focus:border-[#0066cc]"
                 />
               </div>
