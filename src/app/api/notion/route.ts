@@ -45,18 +45,24 @@ export async function POST(req: NextRequest) {
     const notion = new Client({ auth: token });
     const resolveSpeaker = (id: string) => speakerMap?.[id] || id;
 
-    const cleanTitle = (data.title || "무제 녹취록").replace(/\r?\n/g, " ").trim();
-    const cleanSubtitle = (data.subtitle || "").replace(/\r?\n/g, " ").trim();
+    const cleanTitle = (data.title || "무제 녹취록").replace(/?
+/g, " ").trim();
+    const cleanSubtitle = (data.subtitle || "").replace(/?
+/g, " ").trim();
     const isoDate = date ? new Date(date.replace(" ", "T") + "+09:00").toISOString() : new Date().toISOString();
     const gradeTag = `[등급: ${GRADE_LABEL[retentionGrade] || retentionGrade || "A_1년보관"}]`;
     const kwTags = (data.keywords || []).map((k: string) => `#${k.replace(/^#/, "")}`).join(" ");
     const combinedNote = [gradeTag, note, kwTags].filter(Boolean).join(" | ");
 
-    const bulletText = (data.summaryBullets || []).map((b: string) => `• ${b}`).join("\n");
+    const bulletText = (data.summaryBullets || []).map((b: string) => `• ${b}`).join("
+");
     const actionText = (data.actionItems || [])
       .map((a: any) => `□ [${resolveSpeaker(a.assignee) || a.assignee}] ${a.task} (${a.due})`)
-      .join("\n");
-    const contentColumnText = [data.summaryParagraph, bulletText, actionText].filter(Boolean).join("\n\n").slice(0, 1950);
+      .join("
+");
+    const contentColumnText = [data.summaryParagraph, bulletText, actionText].filter(Boolean).join("
+
+").slice(0, 1950);
 
     const children: any[] = [
       {

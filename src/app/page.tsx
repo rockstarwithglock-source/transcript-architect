@@ -15,6 +15,8 @@ const RETENTION_GRADES = [
   { value: "B", label: "B등급 · 6개월정리 (B_6개월정리)" },
 ];
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 function parseDateFromFilename(filename: string): string | null {
   const match = filename.match(/(\d{2})(\d{2})(\d{2})[_-](\d{2})(\d{2})/);
   if (!match) return null;
@@ -51,8 +53,23 @@ async function resolveAvailableModelsClient(apiKey: string): Promise<string[]> {
   }
 }
 
-async function uploadToGeminiFilesDirect(file: File, apiKey: string): Promise<{ fileUri: string; mimeType: string }> {
-  const mimeType = file.type || "audio/mp4";
+function normalizeAudioMimeType(file: File): string {
+  const raw = (file.type || "").toLowerCase();
+  const ext = file.name.split(".").pop()?.toLowerCase() || "";
+  if (raw === "audio/x-m4a" || raw === "audio/m4a" || ext === "m4a") return "audio/mp4";
+  if (raw === "audio/x-wav" || ext === "wav") return "audio/wav";
+  if (raw === "audio/mpeg" || ext === "mp3") return "audio/mp3";
+  if (ext === "ogg") return "audio/ogg";
+  if (ext === "flac") return "audio/flac";
+  return raw || "audio/mp4";
+}
+
+async function uploadToGeminiFilesDirect(
+  file: File,
+  apiKey: string,
+  onStatus?: (msg: string) => void
+): Promise<{ fileUri: string; mimeType: string }> {
+  const mimeType = normalizeAudioMimeType(file);
   const startRes = await fetch(
     `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`,
     {
@@ -93,14 +110,30 @@ async function uploadToGeminiFilesDirect(file: File, apiKey: string): Promise<{ 
 
   const fileInfo = await uploadRes.json();
   const uri = fileInfo?.file?.uri;
+  const resourceName = fileInfo?.file?.name;
   if (!uri) throw new Error("업로드된 파일 URI를 찾을 수 없습니다.");
+
+  if (resourceName) {
+    for (let i = 0; i < 20; i++) {
+      const checkRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/${resourceName}?key=${encodeURIComponent(apiKey)}`
+      );
+      if (checkRes.ok) {
+        const meta = await checkRes.json();
+        if (meta.state === "ACTIVE") break;
+        if (meta.state === "FAILED") throw new Error("Gemini 서버에서 오디오 인코딩에 실패했습니다.");
+      }
+      if (onStatus) onStatus(`오디오 파일 인덱싱 대기 중... (${i + 1}초)`);
+      await sleep(1000);
+    }
+  }
 
   return { fileUri: uri, mimeType: fileInfo?.file?.mimeType || mimeType };
 }
 
 function parseStructuredMarkdown(md: string) {
   const getMeta = (key: string) => {
-    const m = md.match(new RegExp(`^\\[${key}\\]\\s*(.+)$`, "m"));
+    const m = md.match(new RegExp(`^\[${key}\]\s*(.+)$`, "m"));
     return m ? m[1].trim() : "";
   };
 
@@ -109,8 +142,10 @@ function parseStructuredMarkdown(md: string) {
   const rawGrade = getMeta("GRADE").toUpperCase();
   const retentionGrade = ["S", "A", "B"].includes(rawGrade) ? rawGrade : "A";
   const retentionReason = getMeta("GRADE_REASON") || "";
-  const title = (getMeta("TITLE") || "무제 녹취록").replace(/\r?\n/g, " ").trim();
-  const subtitle = (getMeta("SUBTITLE") || "").replace(/\r?\n/g, " ").trim();
+  const title = (getMeta("TITLE") || "무제 녹취록").replace(/?
+/g, " ").trim();
+  const subtitle = (getMeta("SUBTITLE") || "").replace(/?
+/g, " ").trim();
   const keywordsRaw = getMeta("KEYWORDS");
   const keywords = keywordsRaw
     ? keywordsRaw
@@ -125,7 +160,8 @@ function parseStructuredMarkdown(md: string) {
   const bulletsMatch = md.match(/\[SUMMARY_BULLETS\]([\s\S]*?)(?=\[ACTION_ITEMS\]|\[SPEAKERS\]|\[TRANSCRIPT\]|$)/);
   const summaryBullets = bulletsMatch
     ? bulletsMatch[1]
-        .split("\n")
+        .split("
+")
         .map((l) => l.replace(/^[-*•]\s*/, "").trim())
         .filter(Boolean)
     : [];
@@ -133,7 +169,8 @@ function parseStructuredMarkdown(md: string) {
   const actionsMatch = md.match(/\[ACTION_ITEMS\]([\s\S]*?)(?=\[SPEAKERS\]|\[TRANSCRIPT\]|$)/);
   const actionItems: { assignee: string; task: string; due: string }[] = [];
   if (actionsMatch) {
-    for (const line of actionsMatch[1].split("\n")) {
+    for (const line of actionsMatch[1].split("
+")) {
       const clean = line.replace(/^[-*•]\s*/, "").trim();
       if (!clean) continue;
       const m = clean.match(/^\[([^\]]+)\]\s*(.+?)(?:\s*\|\s*(.+))?$/);
@@ -154,7 +191,8 @@ function parseStructuredMarkdown(md: string) {
   const speakers: { id: string; label: string; sampleQuote: string }[] = [];
   if (speakersMatch) {
     let idx = 1;
-    for (const line of speakersMatch[1].split("\n")) {
+    for (const line of speakersMatch[1].split("
+")) {
       const clean = line.replace(/^[-*•]\s*/, "").trim();
       if (!clean) continue;
       const parts = clean.split("|").map((p) => p.trim());
@@ -187,7 +225,8 @@ function parseStructuredMarkdown(md: string) {
     utterances: { speakerId: string; text: string }[];
   } | null = null;
 
-  for (const rawLine of transcriptBody.split("\n")) {
+  for (const rawLine of transcriptBody.split("
+")) {
     const line = rawLine.trim();
     if (!line) continue;
 
@@ -203,7 +242,8 @@ function parseStructuredMarkdown(md: string) {
       continue;
     }
 
-    const uttMatch = line.match(/^(?:[-*•]\s*)?(?:\*\*)?([^:*\n]+?)(?:\*\*)?\s*:\s*(.+)$/);
+    const uttMatch = line.match(/^(?:[-*•]\s*)?(?:\*\*)?([^:*
+]+?)(?:\*\*)?\s*:\s*(.+)$/);
     if (uttMatch) {
       if (!currentSec) {
         currentSec = { index: "01", timeRange: "00:00 ~ 종료", topic: "전체 대화 기록", utterances: [] };
@@ -246,13 +286,14 @@ async function uploadToGoogleDriveDirect(
   retentionGrade: string,
   description: string
 ): Promise<{ webViewLink: string; folderName: string }> {
+  const mimeType = normalizeAudioMimeType(file);
   const initRes = await fetch("/api/gdrive", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       action: "init",
       fileName: file.name,
-      mimeType: file.type || "audio/mp4",
+      mimeType,
       fileSize: file.size,
       retentionGrade,
       description,
@@ -264,7 +305,7 @@ async function uploadToGoogleDriveDirect(
   const putRes = await fetch(initJson.uploadUrl, {
     method: "PUT",
     headers: {
-      "Content-Type": file.type || "audio/mp4",
+      "Content-Type": mimeType,
     },
     body: file,
   });
@@ -387,7 +428,7 @@ export default function TranscriptArchitectPage() {
       let uploaded: { fileUri: string; mimeType: string } | null = null;
       if (file) {
         setLoadingStep("1/2 오디오 파일 직접 전송 중 (대용량 지원)...");
-        uploaded = await uploadToGeminiFilesDirect(file, activeKey);
+        uploaded = await uploadToGeminiFilesDirect(file, activeKey, (msg) => setLoadingStep(msg));
       }
 
       setLoadingStep("2/2 고밀도 전문 전사 및 구조화 분석 중...");
@@ -448,13 +489,14 @@ export default function TranscriptArchitectPage() {
       const parts: any[] = [{ text: promptText }];
       if (uploaded) {
         parts.push({
-          file_data: {
-            file_uri: uploaded.fileUri,
-            mime_type: uploaded.mimeType,
+          fileData: {
+            fileUri: uploaded.fileUri,
+            mimeType: uploaded.mimeType,
           },
         });
       } else {
-        parts.push({ text: `초벌 텍스트:\n${rawText}` });
+        parts.push({ text: `초벌 텍스트:
+${rawText}` });
       }
 
       let fullMarkdown = "";
@@ -481,7 +523,7 @@ export default function TranscriptArchitectPage() {
                 body: JSON.stringify({
                   contents: [{ parts }],
                   generationConfig: {
-                    maxOutputTokens: 65536,
+                    maxOutputTokens: 32768,
                     temperature: 0.2,
                   },
                 }),
@@ -493,7 +535,7 @@ export default function TranscriptArchitectPage() {
 
           if (!streamRes.ok) {
             const errText = await streamRes.text();
-            throw new Error(`[${modelName} 오류 ${streamRes.status}] ${errText.slice(0, 200)}`);
+            throw new Error(`[${modelName} 오류 ${streamRes.status}] ${errText.slice(0, 260)}`);
           }
 
           const reader = streamRes.body?.getReader();
@@ -507,7 +549,8 @@ export default function TranscriptArchitectPage() {
             const { done, value } = await reader.read();
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("\n");
+            const lines = buffer.split("
+");
             buffer = lines.pop() || "";
 
             for (const line of lines) {
@@ -537,7 +580,13 @@ export default function TranscriptArchitectPage() {
         } catch (e: any) {
           lastError = e;
           const msg = String(e?.message || "");
-          if (msg.includes("404") || msg.includes("503") || msg.includes("429") || msg.includes("overloaded")) {
+          if (
+            msg.includes("400") ||
+            msg.includes("404") ||
+            msg.includes("503") ||
+            msg.includes("429") ||
+            msg.includes("overloaded")
+          ) {
             setStreamingPreview(`전환 안내: ${msg}`);
             continue;
           }
@@ -630,18 +679,24 @@ export default function TranscriptArchitectPage() {
   const generateMarkdown = () => {
     if (!result) return "";
     const kw = (result.keywords || []).map((k: string) => (k.startsWith("#") ? k : `#${k}`)).join(" ");
-    const bullets = (result.summaryBullets || []).map((b: string) => `  * ${b}`).join("\n");
+    const bullets = (result.summaryBullets || []).map((b: string) => `  * ${b}`).join("
+");
     const actions = (result.actionItems || [])
       .map((a: any) => `  * [ ] **[${speakerMap[a.assignee] || a.assignee}]** ${a.task} (기한: ${a.due})`)
-      .join("\n");
+      .join("
+");
     const sections = (result.sections || [])
       .map((sec: any) => {
         const utts = (sec.utterances || [])
           .map((u: any) => `* **${speakerMap[u.speakerId] || u.speakerId} :** ${u.text}`)
-          .join("\n");
-        return `#### ${sec.index}. [${sec.timeRange}] ${sec.topic}\n${utts}`;
+          .join("
+");
+        return `#### ${sec.index}. [${sec.timeRange}] ${sec.topic}
+${utts}`;
       })
-      .join("\n\n");
+      .join("
+
+");
 
     return `- **일시 :** ${date.replace("T", " ")}
 - **참석 인원 :** ${resolvedAttendees}
@@ -649,8 +704,10 @@ export default function TranscriptArchitectPage() {
 - **원본 파일 경로(URL) :** ${gdriveUrl || "미입력"}
 - **비고 :** ${note || "미입력"}
 
-# **${result.title.replace(/\r?\n/g, " ")}**
-### **${result.subtitle.replace(/\r?\n/g, " ")}**
+# **${result.title.replace(/?
+/g, " ")}**
+### **${result.subtitle.replace(/?
+/g, " ")}**
 
 ---
 
@@ -673,7 +730,7 @@ ${sections}`;
   return (
     <div className="min-h-screen flex flex-col">
       <nav className="h-11 bg-black text-white px-6 flex items-center justify-between text-xs tracking-tight sticky top-0 z-50">
-        <span className="font-semibold">Transcript Architect</span>
+        <span className="font-semibold">Audio Pipelines by Saul Kim</span>
         <div className="flex items-center gap-4">
           <button onClick={() => setDarkMode(!darkMode)} className="text-zinc-300 hover:text-white transition">
             {darkMode ? "라이트 모드" : "다크 모드"}
@@ -691,7 +748,7 @@ ${sections}`;
           disabled={loading}
           className="px-5 py-1.5 rounded-full bg-[#0066cc] text-white text-sm font-normal active:scale-95 transition disabled:opacity-50"
         >
-          {loading ? loadingStep || "전사 진행 중..." : "전사 실행"}
+          {loading ? loadingStep || "전사 진행 중..." : "AUDIT NOW."}
         </button>
       </header>
 
@@ -737,10 +794,10 @@ ${sections}`;
         <div className="max-w-[760px] mx-auto space-y-7">
           <div className="text-center space-y-2">
             <h1 className="text-[36px] md:text-[48px] font-semibold tracking-[-0.02em] leading-[1.08]">
-              올리면 끝나는 단일 파이프라인.
+              Audio Pipelines by Saul Kim
             </h1>
             <p className="text-[19px] md:text-[21px] font-light text-[#7a7a7a] dark:text-[#a1a1a6]">
-              브라우저 직접 스트리밍 전사(무압축 전문) · 자동 분류 · GDrive 등급별 적재 · Notion 아카이브.
+              브라우저 스트리밍 전사(무압축 전문) · 자동 분류 · GDrive 등급별 적재 · Notion 아카이브.
             </p>
           </div>
 
@@ -779,7 +836,7 @@ ${sections}`;
                 onClick={() => setShowOptional(!showOptional)}
                 className="text-xs font-semibold text-[#7a7a7a] hover:text-[#1d1d1f] dark:hover:text-white flex items-center gap-1.5"
               >
-                <span>{showOptional ? "▼ 선택 힌트 닫기 (화자 · 주제 · 초벌 텍스트)" : "▶ 선택 힌트 입력 (화자 · 주제 · 초벌 텍스트 직접 붙여넣기)"}</span>
+                <span>{showOptional ? "▲ 드롭다운 닫기 (화자 · 주제 · 초벌 텍스트 입력)" : "▼ 드롭다운 (화자 · 주제 · 초벌 텍스트 입력)"}</span>
               </button>
 
               {showOptional && (
@@ -813,7 +870,7 @@ ${sections}`;
                         type="text"
                         value={subAttr}
                         onChange={(e) => setSubAttr(e.target.value)}
-                        placeholder="예: 강남 프로젝트, 청담 프로젝트"
+                        placeholder="예: 클래스원의원, 르샤인"
                         className="w-full px-3.5 py-2 text-sm rounded-lg bg-white dark:bg-[#161618] border border-[#e0e0e0] dark:border-white/15"
                       />
                     </div>
@@ -826,7 +883,7 @@ ${sections}`;
                         type="text"
                         value={attendeesInput}
                         onChange={(e) => setAttendeesInput(e.target.value)}
-                        placeholder="예: 김소망, 송다현"
+                        placeholder="예: 김소망, 황희진"
                         className="w-full px-3.5 py-2 text-sm rounded-lg bg-white dark:bg-[#161618] border border-[#e0e0e0] dark:border-white/15"
                       />
                     </div>
@@ -872,9 +929,9 @@ ${sections}`;
               <button
                 onClick={handleTranscribe}
                 disabled={loading}
-                className="w-full sm:w-auto px-8 py-3 rounded-full bg-[#0066cc] text-white text-[17px] font-normal active:scale-95 transition disabled:opacity-50"
+                className="w-full sm:w-auto px-8 py-3 rounded-full bg-[#0066cc] text-white text-[17px] font-medium tracking-wide active:scale-95 transition disabled:opacity-50"
               >
-                {loading ? loadingStep || "오디오 정밀 전사 스트리밍 중..." : "전사 · 자동 분류 · 보존등급 분석 시작"}
+                {loading ? loadingStep || "오디오 정밀 전사 스트리밍 중..." : "AUDIT NOW."}
               </button>
             </div>
           </div>
@@ -1034,14 +1091,18 @@ ${sections}`;
               <div className="space-y-2">
                 <input
                   type="text"
-                  value={result.title.replace(/\r?\n/g, " ")}
-                  onChange={(e) => setResult({ ...result, title: e.target.value.replace(/\r?\n/g, " ") })}
+                  value={result.title.replace(/?
+/g, " ")}
+                  onChange={(e) => setResult({ ...result, title: e.target.value.replace(/?
+/g, " ") })}
                   className="w-full bg-transparent text-[26px] md:text-[32px] font-semibold tracking-tight leading-snug focus:outline-none border-b border-transparent focus:border-[#0066cc]"
                 />
                 <input
                   type="text"
-                  value={result.subtitle.replace(/\r?\n/g, " ")}
-                  onChange={(e) => setResult({ ...result, subtitle: e.target.value.replace(/\r?\n/g, " ") })}
+                  value={result.subtitle.replace(/?
+/g, " ")}
+                  onChange={(e) => setResult({ ...result, subtitle: e.target.value.replace(/?
+/g, " ") })}
                   className="w-full bg-transparent text-[18px] md:text-[20px] font-normal text-[#7a7a7a] dark:text-[#cccccc] leading-snug focus:outline-none border-b border-transparent focus:border-[#0066cc]"
                 />
               </div>
